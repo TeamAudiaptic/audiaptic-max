@@ -7,6 +7,7 @@ const {
 	RESYNC_INTERVAL_MS,
 	RETRY_INTERVAL_MS,
 	CLOCK_CHECK_INTERVAL_MS,
+	MAX_OFFSET_AGE_MS,
 	computeSample,
 	selectBestSample,
 	isBurstComplete,
@@ -111,7 +112,7 @@ test("serverNow is the wall clock before the first sync", () => {
 	assert.equal(world.sync.isSynced(), false);
 	assert.equal(world.sync.serverNow(), world.monotonic + world.wallBase);
 	assert.equal(world.sync.wallOffset(), 0);
-	assert.deepEqual(world.sync.status(), { synced: false, wallOffset: 0, error: 0, age: 0 });
+	assert.deepEqual(world.sync.status(), { synced: false, trusted: false, wallOffset: 0, error: 0, age: 0 });
 });
 
 test("an unsteady burst sends six requests and keeps the lowest-delay sample", async () => {
@@ -333,4 +334,41 @@ test("a clock step forces a re-sync within one check interval", async () => {
 	assert.equal(world.results[1].accepted, true);
 	assert.equal(world.sync.serverNow(), world.monotonic + world.serverBase);
 	world.sync.stop();
+});
+
+test("trusted once synced, and not after stop", async () => {
+	const world = createWorld();
+	assert.equal(world.sync.isTrusted(), false);
+	await world.sync.start();
+	assert.equal(world.sync.isTrusted(), true);
+	assert.equal(world.sync.status().trusted, true);
+	world.sync.stop();
+	assert.equal(world.sync.isTrusted(), false);
+});
+
+test("not trusted while a forced burst is pending, or after it fails", async () => {
+	const world = createWorld();
+	await world.sync.syncNow();
+
+	const pending = world.sync.syncNow({ force: true });
+	assert.equal(world.sync.isTrusted(), false);
+	await pending;
+	assert.equal(world.sync.isTrusted(), true);
+
+	world.delays = [null, null];
+	await world.sync.syncNow({ force: true });
+	assert.equal(world.sync.isTrusted(), false);
+
+	await world.sync.syncNow();
+	assert.equal(world.sync.isTrusted(), true);
+});
+
+test("not trusted once the offset is too old", async () => {
+	const world = createWorld();
+	await world.sync.syncNow();
+
+	world.monotonic += MAX_OFFSET_AGE_MS;
+	assert.equal(world.sync.isTrusted(), true);
+	world.monotonic += 1;
+	assert.equal(world.sync.isTrusted(), false);
 });

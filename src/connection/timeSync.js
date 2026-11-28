@@ -146,6 +146,16 @@ function createTimeSync(options) {
 	}
 
 	/**
+	 * Whether serverNow() can be relied on for timing: synced, no forced burst
+	 * pending (one is pending after a clock jump or sleep, until a burst is
+	 * accepted), and the offset is no more than MAX_OFFSET_AGE_MS old (about
+	 * 15 ms of drift at the worst rate).
+	 */
+	function isTrusted() {
+		return current !== null && !forceNext && monotonicNow() - current.syncedAt <= MAX_OFFSET_AGE_MS;
+	}
+
+	/**
 	 * Current time on the server's clock (epoch ms).
 	 * - Offset already applied.
 	 * - Wall clock until the first sync.
@@ -164,10 +174,11 @@ function createTimeSync(options) {
 
 	function status() {
 		if (current === null) {
-			return { synced: false, wallOffset: 0, error: 0, age: 0 };
+			return { synced: false, trusted: false, wallOffset: 0, error: 0, age: 0 };
 		}
 		return {
 			synced: true,
+			trusted: isTrusted(),
 			wallOffset: wallOffset(),
 			error: current.error,
 			age: monotonicNow() - current.syncedAt
@@ -332,7 +343,7 @@ function createTimeSync(options) {
 		clockCheckTimer = null;
 	}
 
-	return { start, stop, syncNow, serverNow, wallOffset, isSynced, status };
+	return { start, stop, syncNow, serverNow, wallOffset, isSynced, isTrusted, status };
 }
 
 module.exports = {
