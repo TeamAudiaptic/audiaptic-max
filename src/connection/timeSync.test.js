@@ -207,7 +207,102 @@ test("start re-syncs every 60 s and stop ends it", async () => {
 	assert.equal(world.timers.length, 0);
 	await world.advance(RESYNC_INTERVAL_MS * 3);
 	assert.equal(world.results.length, 2);
-	assert.equal(world.sync.isSynced(), true);
+});
+
+test("stop forgets the offset", async () => {
+	const world = createWorld();
+	await world.sync.start();
+	world.sync.stop();
+
+	assert.equal(world.sync.isSynced(), false);
+	assert.equal(world.sync.serverNow(), world.monotonic + world.wallBase);
+
+	// The next burst is accepted whatever its error: there is nothing to compare it with.
+	world.defaultDelay = 400;
+	const result = await world.sync.start();
+	assert.equal(result.accepted, true);
+	world.sync.stop();
+});
+
+test("shiftMs is how far serverNow jumped", async () => {
+	const world = createWorld();
+	const first = await world.sync.syncNow();
+	// From the wall clock to the server clock.
+	assert.equal(first.shiftMs, 250);
+
+	const second = await world.sync.syncNow();
+	assert.equal(second.accepted, true);
+	assert.equal(second.shiftMs, 0);
+
+	// The machine slept for 30 s: serverNow() was 30 s behind until this burst.
+	world.wallBase += 30000;
+	world.serverBase += 30000;
+	const third = await world.sync.syncNow();
+	assert.equal(third.shiftMs, 30000);
+
+	world.defaultDelay = 400;
+	const rejected = await world.sync.syncNow();
+	assert.equal(rejected.accepted, false);
+	assert.equal(rejected.shiftMs, 0);
+});
+
+test("a burst in flight when stop is called changes nothing", async () => {
+	const world = createWorld();
+	const pending = world.sync.start(); // its first request has been sent
+	world.sync.stop();
+
+	const result = await pending;
+	assert.equal(result.accepted, false);
+	assert.equal(result.reason, "Clock sync stopped");
+	assert.equal(world.requests, 1); // it sent no more requests
+	assert.equal(world.results.length, 0);
+	assert.equal(world.sync.isSynced(), false);
+});
+
+test("start right after stop runs a fresh burst instead of the abandoned one", async () => {
+	const world = createWorld();
+	const abandoned = world.sync.start();
+	world.sync.stop();
+	const fresh = world.sync.start();
+
+	const [abandonedResult, freshResult] = await Promise.all([abandoned, fresh]);
+	assert.equal(freshResult.accepted, true);
+	// Callers of the abandoned burst get the one that replaced it.
+	assert.equal(abandonedResult, freshResult);
+	assert.equal(world.requests, 1 + 3);
+	assert.equal(world.results.length, 1);
+	world.sync.stop();
+});
+
+test("a forced sync abandons the burst in flight and is accepted even if worse", async () => {
+	const world = createWorld();
+	await world.sync.syncNow();
+	assert.equal(world.sync.status().error, 10);
+
+	const shared = world.sync.syncNow(); // its first request has been sent
+	world.defaultDelay = 400;
+	const forced = world.sync.syncNow({ force: true });
+
+	const [sharedResult, forcedResult] = await Promise.all([shared, forced]);
+	assert.equal(forcedResult.accepted, true);
+	assert.equal(forcedResult.status.error, 200);
+	assert.equal(sharedResult, forcedResult);
+	// The first burst (3), the abandoned one's single request, the forced burst (3).
+	assert.equal(world.requests, 3 + 1 + 3);
+	assert.equal(world.results.length, 2);
+});
+
+test("a forced sync that fails keeps forcing until a burst is accepted", async () => {
+	const world = createWorld();
+	await world.sync.syncNow();
+
+	world.delays = [null, null];
+	const failed = await world.sync.syncNow({ force: true });
+	assert.equal(failed.accepted, false);
+
+	world.defaultDelay = 400;
+	const next = await world.sync.syncNow();
+	assert.equal(next.accepted, true);
 });
 
 test("a failed burst retries after 10 s", async () => {

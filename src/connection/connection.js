@@ -274,7 +274,11 @@ function attachSocketHandlers(nextSocket, url) {
 	nextSocket.on("close", (code, reason) => {
 		if (socket === nextSocket) {
 			socket = null;
+			// Forgets the offset, so report "unsynced"; reconnecting syncs again.
 			timeSync.stop();
+			emitSyncStatus().catch(error => {
+				maxAPI.post(error.message, maxAPI.POST_LEVELS.ERROR);
+			});
 		}
 		const detail = reason.toString();
 		maxAPI.outlet("connection", "disconnected", code, detail).catch(error => {

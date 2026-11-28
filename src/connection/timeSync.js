@@ -114,7 +114,9 @@ function shouldAccept(current, candidate, now) {
  * @param {() => number} options.monotonicNow Monotonic milliseconds.
  * @param {() => number} options.wallNow Wall-clock epoch milliseconds.
  * @param {(result: object) => void} [options.onResult] Called after every
- *   burst with { accepted, reason, status }.
+ *   burst with { accepted, reason, shiftMs, status }. shiftMs is how far
+ *   serverNow() jumped when the burst replaced the offset (0 if it didn't).
+ *   Not called for an abandoned burst (see syncNow and stop).
  * @param {Function} [options.setTimeout]
  * @param {Function} [options.clearTimeout]
  */
@@ -124,9 +126,15 @@ function createTimeSync(options) {
 	const startTimer = options.setTimeout || setTimeout;
 	const cancelTimer = options.clearTimeout || clearTimeout;
 
-	// { monotonicOffset, error, syncedAt (monotonic) }, or null until synced.
+	// { monotonicOffset, error, syncedAt (monotonic) }, or null until synced
+	// and again after stop().
 	let current = null;
+	// Accept the next burst unconditionally; stays set until a burst is accepted.
 	let forceNext = false;
+	// Bumped by stop() and by a forced syncNow(). A burst that started under an
+	// older generation was abandoned: it stops sampling, doesn't change the
+	// offset, and doesn't report a result.
+	let generation = 0;
 	let running = false;
 	let inFlight = null;
 	let resyncTimer = null;
@@ -173,12 +181,17 @@ function createTimeSync(options) {
 		return computeSample(t1, serverTimestamp, t4);
 	}
 
-	async function burst() {
+	/** @returns {Promise<object | null>} The outcome, or null if the burst was abandoned. */
+	async function burst(burstGeneration) {
 		const samples = [];
 		let consecutiveFailures = 0;
 		let lastFailure = "no usable samples";
 
-		while (!isBurstComplete(samples) && consecutiveFailures < MAX_CONSECUTIVE_FAILURES) {
+		while (
+			burstGeneration === generation &&
+			!isBurstComplete(samples) &&
+			consecutiveFailures < MAX_CONSECUTIVE_FAILURES
+		) {
 			try {
 				samples.push(await takeSample());
 				consecutiveFailures = 0;
@@ -189,19 +202,25 @@ function createTimeSync(options) {
 			}
 		}
 
+		if (burstGeneration !== generation) {
+			return null;
+		}
+
 		const best = selectBestSample(samples);
 		if (best === null) {
-			return { accepted: false, reason: `Clock sync failed: ${lastFailure}` };
+			return { accepted: false, reason: `Clock sync failed: ${lastFailure}`, shiftMs: 0 };
 		}
 
 		const now = monotonicNow();
 		if (!forceNext && !shouldAccept(current, best, now)) {
-			return { accepted: false, reason: null };
+			return { accepted: false, reason: null, shiftMs: 0 };
 		}
 
+		// What serverNow() was adding to the monotonic clock until now.
+		const previousOffset = current === null ? wallNow() - now : current.monotonicOffset;
 		current = { monotonicOffset: best.monotonicOffset, error: best.error, syncedAt: now };
 		forceNext = false;
-		return { accepted: true, reason: null };
+		return { accepted: true, reason: null, shiftMs: best.monotonicOffset - previousOffset };
 	}
 
 	function scheduleResync(delayMs) {
@@ -209,35 +228,56 @@ function createTimeSync(options) {
 		resyncTimer = running ? startTimer(() => { syncNow(); }, delayMs) : null;
 	}
 
-	/**
-	 * Runs one burst. Calls made while a burst is in flight share its result.
-	 * Never rejects.
-	 *
-	 * @returns {Promise<{ accepted: boolean, reason: string | null, status: object }>}
-	 */
-	function syncNow() {
-		if (inFlight !== null) {
-			return inFlight;
-		}
-
+	function runBurst() {
 		cancelTimer(resyncTimer);
 		resyncTimer = null;
-		inFlight = burst()
-			.catch(error => ({ accepted: false, reason: `Clock sync failed: ${error.message}` }))
+		const burstGeneration = generation;
+		const run = burst(burstGeneration)
+			.catch(error => ({ accepted: false, reason: `Clock sync failed: ${error.message}`, shiftMs: 0 }))
 			.then(outcome => {
+				if (outcome === null || burstGeneration !== generation) {
+					// Abandoned. Callers waiting on it get the burst that replaced
+					// it, if any; after stop() there is none.
+					return inFlight || { accepted: false, reason: "Clock sync stopped", shiftMs: 0, status: status() };
+				}
 				inFlight = null;
 				scheduleResync(outcome.accepted ? RESYNC_INTERVAL_MS : RETRY_INTERVAL_MS);
 				const result = { ...outcome, status: status() };
 				onResult(result);
 				return result;
 			});
-		return inFlight;
+		inFlight = run;
+		return run;
+	}
+
+	/**
+	 * Runs one burst. Calls made while a burst is in flight share its result,
+	 * unless `force` is set. Never rejects.
+	 *
+	 * @param {object} [options]
+	 * @param {boolean} [options.force] Accept the result whatever its error,
+	 *   and don't reuse a burst already in flight: its samples may predate
+	 *   whatever prompted this call (sleep, a network change), so it is
+	 *   abandoned and a new one is run.
+	 * @returns {Promise<{ accepted: boolean, reason: string | null, shiftMs: number, status: object }>}
+	 */
+	function syncNow({ force = false } = {}) {
+		if (inFlight !== null) {
+			if (!force) {
+				return inFlight;
+			}
+			generation += 1; // abandon it
+		}
+		if (force) {
+			forceNext = true;
+		}
+		return runBurst();
 	}
 
 	/**
 	 * The wall clock and the monotonic clock should advance together. If they
 	 * do not, either the OS changed the wall clock or the machine slept and
-	 * the monotonic clock paused; the next burst is accepted unconditionally.
+	 * the monotonic clock paused; a forced burst runs.
 	 */
 	function checkClocks() {
 		const check = { wall: wallNow(), monotonic: monotonicNow() };
@@ -249,8 +289,7 @@ function createTimeSync(options) {
 
 		const divergence = (check.wall - previous.wall) - (check.monotonic - previous.monotonic);
 		if (Math.abs(divergence) > CLOCK_STEP_THRESHOLD_MS) {
-			forceNext = true;
-			syncNow();
+			syncNow({ force: true });
 		}
 	}
 
@@ -275,8 +314,17 @@ function createTimeSync(options) {
 		return syncNow();
 	}
 
-	/** Stops the timers. The last offset is kept and still applied. */
+	/**
+	 * Stops the timers, abandons any burst in flight, and forgets the offset:
+	 * serverNow() is the wall clock again until the next sync. The offset isn't
+	 * kept because it can't be trusted later; the machine may sleep meanwhile,
+	 * and the monotonic clock pauses while it does.
+	 */
 	function stop() {
+		generation += 1;
+		inFlight = null;
+		current = null;
+		forceNext = false;
 		running = false;
 		cancelTimer(resyncTimer);
 		cancelTimer(clockCheckTimer);
