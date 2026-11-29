@@ -2,7 +2,7 @@
     "name": "davhi",
     "version": 1,
     "creationdate": 3876835477,
-    "modificationdate": 3877654908,
+    "modificationdate": 3878761796,
     "viewrect": [ 368.0, 194.0, 552.0, 500.0 ],
     "autoorganize": 1,
     "hideprojectwindow": 0,
@@ -164,6 +164,14 @@
             "timeline-test.maxpat": {
                 "kind": "patcher",
                 "local": 1
+            },
+            "timeline.maxhelp": {
+                "kind": "helpfile",
+                "local": 1,
+                "singleton": {
+                    "bootpath": "~/RIT/davhi/audiaptic-max/src/timeline",
+                    "projectrelativepath": "../timeline"
+                }
             }
         },
         "code": {
@@ -175,20 +183,20 @@
                     "projectrelativepath": "../connection"
                 }
             },
-            "torch.js": {
-                "kind": "javascript",
-                "local": 1,
-                "singleton": {
-                    "bootpath": "~/RIT/davhi/audiaptic-max/src/torch",
-                    "projectrelativepath": "../torch"
-                }
-            },
             "timeline.js": {
                 "kind": "javascript",
                 "local": 1,
                 "singleton": {
                     "bootpath": "~/RIT/davhi/audiaptic-max/src/timeline",
                     "projectrelativepath": "../timeline"
+                }
+            },
+            "torch.js": {
+                "kind": "javascript",
+                "local": 1,
+                "singleton": {
+                    "bootpath": "~/RIT/davhi/audiaptic-max/src/torch",
+                    "projectrelativepath": "../torch"
                 }
             }
         }
