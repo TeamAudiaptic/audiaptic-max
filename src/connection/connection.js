@@ -1,15 +1,24 @@
 const path = require("path");
 const { randomUUID } = require("crypto");
+const { performance } = require("perf_hooks");
 const WebSocket = require("ws");
 const dotenv = require("dotenv");
 const maxAPI = require("max-api");
+const { createTimeSync } = require("./timeSync");
 
 const ENV_PATH = path.join(__dirname, ".env");
+const TIME_REQUEST_TIMEOUT_MS = 2000;
 
 let socket = null;
 let connecting = null;
 let universalDelayMs = 0;
 let nextSequence = 0;
+let timeURL = null;
+let warnedUnsynced = false;
+// The epochTimestamp (server clock) of the latest start event sent, or null.
+// Shown as the start status. Every start cues Max; on devices, a later start
+// replaces the timeline of the previous one.
+let startedAt = null;
 
 function isNonNegativeInteger(value) {
 	return Number.isSafeInteger(value) && value >= 0;
@@ -42,22 +51,110 @@ function parseFrame(argumentsList) {
 	}
 }
 
-function resolveEpochTimestamp(event) {
-	if (Object.hasOwn(event, "epochTimestamp") &&
-		event.epochTimestamp !== null &&
-		event.epochTimestamp !== 0
-	) {
-		return event.epochTimestamp;
+/**
+ * Reads the DAVHI server's clock once. The time sync controller measures the
+ * round trip around this call.
+ *
+ * @returns {Promise<number>} The server's Unix-epoch milliseconds.
+ */
+async function fetchServerTime() {
+	if (typeof fetch !== "function") {
+		throw new Error("this Node version has no fetch; Node 18 or later is required");
+	}
+	if (timeURL === null) {
+		timeURL = loadConfiguration().timeURL;
 	}
 
-	if (Object.hasOwn(event, "relativeTimestamp") &&
-		event.relativeTimestamp !== null &&
-		event.relativeTimestamp !== 0
-	) {
+	const response = await fetch(timeURL, {
+		cache: "no-store",
+		signal: AbortSignal.timeout(TIME_REQUEST_TIMEOUT_MS)
+	});
+	if (!response.ok) {
+		throw new Error(`${timeURL} returned HTTP ${response.status}`);
+	}
+	const body = await response.json();
+	if (body === null || typeof body !== "object" || !Number.isFinite(body.serverTimestamp)) {
+		throw new Error(`${timeURL} did not return a serverTimestamp`);
+	}
+	return body.serverTimestamp;
+}
+
+function roundTenth(value) {
+	return Math.round(value * 10) / 10;
+}
+
+/**
+ * Reports the clock sync state: sync <state> <offsetMs> <errorMs> <ageMs>.
+ * offsetMs is the wall offset: how far the server is ahead of this machine.
+ */
+async function emitSyncStatus() {
+	const status = timeSync.status();
+	await maxAPI.outlet(
+		"sync",
+		status.synced ? "synced" : "unsynced",
+		roundTenth(status.wallOffset),
+		roundTenth(status.error),
+		Math.round(status.age)
+	);
+}
+
+const timeSync = createTimeSync({
+	fetchServerTime,
+	monotonicNow: () => performance.now(),
+	wallNow: () => Date.now(),
+	onResult: result => {
+		if (result.accepted) {
+			warnedUnsynced = false;
+		}
+		const report = result.reason === null
+			? emitSyncStatus()
+			: emitError("sync", "-", result.reason).then(emitSyncStatus);
+		report.catch(error => {
+			maxAPI.post(error.message, maxAPI.POST_LEVELS.ERROR);
+		});
+	}
+});
+
+/**
+ * Current time on the server's clock (whole epoch ms).
+ * - Offset already applied; don't add it again.
+ * - For timestamps created here; patch-supplied ones use convertEpochTimestamp.
+ * - Wall clock until the first sync.
+ */
+function serverNow() {
+	return Math.round(timeSync.serverNow());
+}
+
+function hasTimestamp(event, field) {
+	return Object.hasOwn(event, field) && event[field] !== null && event[field] !== 0;
+}
+
+/**
+ * Moves an epochTimestamp supplied by a patch from this machine's clock to
+ * the DAVHI server's clock. Patches always work in wall-clock time; the offset is
+ * applied here and nowhere else. Values that are not numbers are left for the
+ * server to reject.
+ *
+ * @param {object} event An event that may carry an epochTimestamp.
+ * @returns {object} The event with any epochTimestamp on the server clock.
+ */
+function convertEpochTimestamp(event) {
+	if (!hasTimestamp(event, "epochTimestamp") || !Number.isFinite(event.epochTimestamp)) {
+		return event;
+	}
+	return { ...event, epochTimestamp: Math.round(event.epochTimestamp + timeSync.wallOffset()) };
+}
+
+function resolveEpochTimestamp(event) {
+	if (hasTimestamp(event, "epochTimestamp")) {
+		return convertEpochTimestamp(event).epochTimestamp;
+	}
+
+	if (hasTimestamp(event, "relativeTimestamp")) {
 		return null;
 	}
 
-	return Date.now() + universalDelayMs;
+	return serverNow() + universalDelayMs;
 }
 
 /**
@@ -76,6 +173,32 @@ function assignEventIdentity(event) {
 	};
 	nextSequence += 1;
 	return identifiedEvent;
+}
+
+/**
+ * The time endpoint is GET /api/time on the same host as the performer
+ * WebSocket (ws://host/api/performer -> http://host/api/time).
+ * DAVHI_TIME_URL overrides it.
+ */
+function resolveTimeURL(webSocketURL) {
+	const override = process.env.DAVHI_TIME_URL;
+	if (typeof override === "string" && override.length > 0) {
+		let parsedOverride;
+		try {
+			parsedOverride = new URL(override);
+		} catch (error) {
+			throw new Error(`DAVHI_TIME_URL is invalid: ${error.message}`);
+		}
+		if (parsedOverride.protocol !== "http:" && parsedOverride.protocol !== "https:") {
+			throw new Error("DAVHI_TIME_URL must use http: or https:");
+		}
+		return parsedOverride.toString();
+	}
+
+	const derived = new URL("time", webSocketURL);
+	derived.protocol = webSocketURL.protocol === "wss:" ? "https:" : "http:";
+	derived.search = "";
+	return derived.toString();
 }
 
 function loadConfiguration() {
@@ -100,7 +223,16 @@ function loadConfiguration() {
 		throw new Error("DAVHI_WEBSOCKET_URL must use ws: or wss:");
 	}
 
-	return { url: parsedURL.toString(), token };
+	// The server authenticates the performer by a token in the query string
+	// (/api/performer?token=<token>). url stays token-free so it can be logged.
+	const connectURL = new URL(parsedURL);
+	connectURL.searchParams.set("token", token);
+
+	return {
+		url: parsedURL.toString(),
+		connectURL: connectURL.toString(),
+		timeURL: resolveTimeURL(parsedURL)
+	};
 }
 
 function socketIsOpen() {
@@ -142,6 +274,11 @@ function attachSocketHandlers(nextSocket, url) {
 	nextSocket.on("close", (code, reason) => {
 		if (socket === nextSocket) {
 			socket = null;
+			// Forgets the offset, so report "unsynced"; reconnecting syncs again.
+			timeSync.stop();
+			emitSyncStatus().catch(error => {
+				maxAPI.post(error.message, maxAPI.POST_LEVELS.ERROR);
+			});
 		}
 		const detail = reason.toString();
 		maxAPI.outlet("connection", "disconnected", code, detail).catch(error => {
@@ -165,11 +302,9 @@ function openConnection() {
 	}
 
 	const configuration = loadConfiguration();
+	timeURL = configuration.timeURL;
 	connecting = new Promise((resolve, reject) => {
-		const nextSocket = new WebSocket(configuration.url, {
-			headers: { Authorization: `Bearer ${configuration.token}` },
-			handshakeTimeout: 10000
-		});
+		const nextSocket = new WebSocket(configuration.connectURL, { handshakeTimeout: 10000 });
 		attachSocketHandlers(nextSocket, configuration.url);
 
 		const rejectConnection = error => {
@@ -199,6 +334,9 @@ function openConnection() {
 async function connect() {
 	try {
 		await openConnection();
+		// One burst before anything timed is sent, then every 60 s until the
+		// socket closes. A failed burst is reported but does not block sending.
+		await timeSync.start();
 		await maxAPI.outlet("connection", "connected");
 	} catch (error) {
 		await emitError("connection", "-", error.message);
@@ -233,22 +371,108 @@ async function setDelay(value) {
 }
 
 /**
+ * Runs a clock sync burst now, in addition to the automatic ones. The result
+ * is reported on the sync outlet, or as a sync error.
+ */
+async function sync() {
+	await timeSync.syncNow();
+}
+
+function isStartEvent(event) {
+	return event !== null && typeof event === "object" && event.type === "start";
+}
+
+/**
  * Prepares a parsed frame for the server. A single event gets an identity, a
  * resolved epochTimestamp, and a sentTimestamp. Each event in a list gets an
- * identity and a sentTimestamp only, with sequences in list order; list events
- * are expected to carry their own timing, so it is not changed.
+ * identity and a sentTimestamp, with sequences in list order. List events are
+ * expected to carry their own timing, except a start event: one without an
+ * epochTimestamp gets the same fallback as a single event, the current time
+ * plus the universal delay, so a timeline can lead with an untimed start.
+ *
+ * Every timestamp is on the DAVHI server's clock: sentTimestamp and the
+ * fallback epochTimestamp are read from it, and an epochTimestamp supplied by
+ * a patch is converted to it. relativeTimestamp is an offset and is unchanged.
  *
  * @param {*} frame A single event or a list of events.
  * @returns {object | object[]} The frame to send, in the same form it arrived.
  */
 function prepareFrame(frame) {
-	const sentTimestamp = Date.now();
+	const sentTimestamp = serverNow();
 	if (Array.isArray(frame)) {
-		return frame.map(event => ({ ...assignEventIdentity(event), sentTimestamp }));
+		return frame.map(event => {
+			const identifiedEvent = assignEventIdentity(event);
+			const prepared = isStartEvent(event)
+				? { ...identifiedEvent, epochTimestamp: resolveEpochTimestamp(identifiedEvent) }
+				: convertEpochTimestamp(identifiedEvent);
+			return { ...prepared, sentTimestamp };
+		});
 	}
 
 	const event = assignEventIdentity(frame);
 	return { ...event, epochTimestamp: resolveEpochTimestamp(event), sentTimestamp };
+}
+
+function pad(value, length = 2) {
+	return String(value).padStart(length, "0");
+}
+
+/** Formats a server-clock epoch time as this machine's local time of day. */
+function formatLocalTime(epochTimestamp) {
+	const date = new Date(epochTimestamp - timeSync.wallOffset());
+	return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}.${pad(date.getMilliseconds(), 3)}`;
+}
+
+async function emitStartStatus() {
+	if (startedAt === null) {
+		await maxAPI.outlet("startStatus", "not", "started");
+	} else {
+		await maxAPI.outlet("startStatus", "started", "at", formatLocalTime(startedAt));
+	}
+}
+
+/**
+ * Cues Max for a start event that has just been sent:
+ * start <msUntilStart> <epochTimestamp>.
+ *
+ * Max and every device convert the same server-clock epochTimestamp with their
+ * own clock offsets, so Max knows when devices execute the start without
+ * waiting for the server. msUntilStart is measured when the cue is sent, so a
+ * patch can pass it straight to [delay]. A start that is already due cues with
+ * 0 and a warning.
+ *
+ * Every start cues Max, since a later start restarts the timeline on the
+ * devices. If a frame holds more than one, the last one is the timeline the
+ * devices end up on, so that one cues.
+ *
+ * @param {object[]} events The events of a frame that was just sent.
+ */
+async function cueStart(events) {
+	const start = events.filter(isStartEvent).pop();
+	if (start === undefined) {
+		return;
+	}
+	if (!Number.isFinite(start.epochTimestamp)) {
+		maxAPI.post("A start event was sent with a relativeTimestamp only; it does not cue Max.", maxAPI.POST_LEVELS.WARN);
+		return;
+	}
+
+	startedAt = start.epochTimestamp;
+	const msUntilStart = start.epochTimestamp - serverNow();
+	if (msUntilStart <= 0) {
+		maxAPI.post(
+			`The start time was reached ${-msUntilStart} ms before Max was cued, so devices receive it late; increase the universal delay.`,
+			maxAPI.POST_LEVELS.WARN
+		);
+	}
+	if (!timeSync.isSynced()) {
+		maxAPI.post(
+			"The start was timed without a clock sync, so Max may not start at the same time as the devices.",
+			maxAPI.POST_LEVELS.WARN
+		);
+	}
+	await maxAPI.outlet("start", Math.max(0, msUntilStart), start.epochTimestamp);
+	await emitStartStatus();
 }
 
 async function emitErrorForEach(events, message) {
@@ -267,6 +491,14 @@ async function send(...argumentsList) {
 	}
 	const events = Array.isArray(frame) ? frame : [frame];
 
+	if (!timeSync.isSynced() && !warnedUnsynced) {
+		warnedUnsynced = true;
+		maxAPI.post(
+			"Clock is not synced with the DAVHI server; timestamps use this machine's clock.",
+			maxAPI.POST_LEVELS.WARN
+		);
+	}
+
 	if (!socketIsOpen()) {
 		await emitErrorForEach(events, "WebSocket is not connected");
 		return;
@@ -277,6 +509,10 @@ async function send(...argumentsList) {
 		console.log(`send: ${serializedFrame}`);
 		await new Promise((resolve, reject) => {
 			socket.send(serializedFrame, error => (error ? reject(error) : resolve()));
+		});
+		// The frame has been sent, so a failure to cue is not a send failure.
+		await cueStart(events).catch(error => {
+			maxAPI.post(`Could not cue the start: ${error.message}`, maxAPI.POST_LEVELS.ERROR);
 		});
 		for (const event of events) {
 			const epochTimestamp = event.epochTimestamp === undefined || event.epochTimestamp === null ? "null" : event.epochTimestamp;
@@ -293,7 +529,13 @@ maxAPI.addHandlers({
 	disconnect,
 	setDelay,
 	getDelay: async () => maxAPI.outlet("delay", universalDelayMs),
+	sync,
+	getSync: emitSyncStatus,
+	getStart: emitStartStatus,
 	send
 });
 
 maxAPI.post("Audiaptic connection ready. Send connect to open the WebSocket.");
+emitStartStatus().catch(error => {
+	maxAPI.post(error.message, maxAPI.POST_LEVELS.ERROR);
+});
